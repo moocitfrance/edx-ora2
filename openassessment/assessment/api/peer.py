@@ -760,7 +760,7 @@ def get_active_assessment_submission(submission_uuid):
         raise PeerAssessmentWorkflowError(error_message % error_message_args) from ex
 
 
-def get_submission_to_assess(submission_uuid, graded_by, peek=False):
+def get_submission_to_assess(submission_uuid, graded_by, peek=False, use_balanced_queue=False):
     """Get a submission to peer evaluate.
 
     Retrieves a submission for assessment for the given student. This will
@@ -780,6 +780,9 @@ def get_submission_to_assess(submission_uuid, graded_by, peek=False):
             requires before it has completed the peer assessment process.
         peek (bool): When True, will verify a submission is available, without
             creating a workflow to begin grading.
+        use_balanced_queue (bool): When True, prefer submissions with the
+            fewest completed assessments and active leases, randomize ties,
+            and reserve the selected submission atomically.
 
     Returns:
         dict: A peer submission for assessment. This contains a 'student_item',
@@ -818,19 +821,28 @@ def get_submission_to_assess(submission_uuid, graded_by, peek=False):
         return None
 
     open_item = workflow.find_active_assessments()
+    reserved_item = None
     peer_submission_uuid = open_item.submission_uuid if open_item else None
     # If there is an active assessment for this user, get that submission,
     # otherwise, get the first assessment for review, otherwise,
     # get the first submission available for over grading ("over-grading").
     if peer_submission_uuid is None:
-        peer_submission_uuid = workflow.get_submission_for_review(graded_by)
+        if use_balanced_queue and not peek:
+            reserved_item = workflow.reserve_submission_for_review(graded_by)
+            peer_submission_uuid = reserved_item.submission_uuid if reserved_item else None
+        else:
+            peer_submission_uuid = workflow.get_submission_for_review(
+                graded_by,
+                use_balanced_queue=use_balanced_queue,
+            )
     if peer_submission_uuid is None:
         peer_submission_uuid = workflow.get_submission_for_over_grading()
     if peer_submission_uuid:
         try:
             submission_data = sub_api.get_submission(peer_submission_uuid)
             if not peek:
-                PeerWorkflow.create_item(workflow, peer_submission_uuid)
+                if reserved_item is None:
+                    PeerWorkflow.create_item(workflow, peer_submission_uuid)
                 _log_workflow(peer_submission_uuid, workflow)
             return submission_data
         except sub_api.SubmissionNotFoundError as ex:

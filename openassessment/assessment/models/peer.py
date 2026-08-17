@@ -14,7 +14,8 @@ import logging
 import random
 
 from django.conf import settings
-from django.db import DatabaseError, models
+from django.db import DatabaseError, connection, models, transaction
+from django.db.models.functions import Coalesce, Random
 from django.utils.timezone import now
 
 from openassessment.assessment.errors import PeerAssessmentInternalError, PeerAssessmentWorkflowError
@@ -329,7 +330,44 @@ class PeerWorkflow(models.Model):
 
         return valid_open_items[0] if valid_open_items else None
 
-    def get_submission_for_review(self, graded_by):
+    def _balanced_submission_candidates(self, graded_by):
+        """Return review candidates ordered by current coverage, then randomly."""
+        oldest_acceptable = now() - self.TIME_LIMIT
+        active_or_completed_items = PeerWorkflowItem.objects.filter(
+            author_id=models.OuterRef("pk")
+        ).filter(
+            models.Q(assessment__isnull=False) | models.Q(started_at__gt=oldest_acceptable)
+        ).values("author_id").annotate(
+            count=models.Count("id")
+        ).values("count")
+        already_graded = PeerWorkflowItem.objects.filter(
+            author_id=models.OuterRef("pk"),
+            scorer_id=self.id,
+            assessment__isnull=False,
+        )
+
+        return PeerWorkflow.objects.filter(
+            item_id=self.item_id,
+            course_id=self.course_id,
+            grading_completed_at__isnull=True,
+            cancelled_at__isnull=True,
+        ).exclude(
+            student_id=self.student_id,
+        ).annotate(
+            active_or_completed_count=Coalesce(
+                models.Subquery(active_or_completed_items, output_field=models.IntegerField()),
+                models.Value(0),
+            ),
+            already_graded=models.Exists(already_graded),
+        ).filter(
+            already_graded=False,
+            active_or_completed_count__lt=graded_by,
+        ).order_by(
+            "active_or_completed_count",
+            Random(),
+        )
+
+    def get_submission_for_review(self, graded_by, use_balanced_queue=False):
         """
         Find a submission for peer assessment. This function will find the next
         submission that requires assessment, excluding any submission that has been
@@ -337,6 +375,8 @@ class PeerWorkflow(models.Model):
 
         Args:
             graded_by (unicode): Student ID of the scorer.
+            use_balanced_queue (bool): Whether to order candidates by current
+                coverage and randomize ties instead of using the legacy FIFO.
 
         Returns:
             submission_uuid (str): The submission_uuid for the submission to review.
@@ -346,6 +386,10 @@ class PeerWorkflow(models.Model):
                 the workflows or workflow items for this request.
 
         """
+        if use_balanced_queue:
+            peer_workflow = self._balanced_submission_candidates(graded_by).first()
+            return peer_workflow.submission_uuid if peer_workflow else None
+
         timeout = (now() - self.TIME_LIMIT).strftime("%Y-%m-%d %H:%M:%S")
         # The follow query behaves as the Peer Assessment Queue. This will
         # find the next submission (via PeerWorkflow) in this course / question
@@ -399,6 +443,48 @@ class PeerWorkflow(models.Model):
             ).format(self)
             logger.exception(error_message)
             raise PeerAssessmentInternalError(error_message) from ex
+
+    @transaction.atomic
+    def reserve_submission_for_review(self, graded_by):
+        """Atomically reserve a candidate from the balanced peer-review queue."""
+        active_item = self.find_active_assessments()
+        if active_item is not None:
+            return active_item
+
+        skipped_locked_ids = []
+        unavailable_ids = []
+
+        while True:
+            candidate = self._balanced_submission_candidates(graded_by).exclude(
+                pk__in=skipped_locked_ids + unavailable_ids
+            ).first()
+
+            if candidate is None:
+                if not skipped_locked_ids:
+                    return None
+
+                # Every remaining candidate is temporarily locked. Wait for one
+                # instead of incorrectly falling through to over-grading.
+                candidate_id = skipped_locked_ids.pop()
+                peer_workflow = PeerWorkflow.objects.select_for_update().get(pk=candidate_id)
+            else:
+                locked_candidate = PeerWorkflow.objects.filter(pk=candidate.pk)
+                if connection.features.has_select_for_update_skip_locked:
+                    locked_candidate = locked_candidate.select_for_update(skip_locked=True)
+                else:
+                    locked_candidate = locked_candidate.select_for_update()
+                peer_workflow = locked_candidate.first()
+
+                if peer_workflow is None:
+                    skipped_locked_ids.append(candidate.pk)
+                    continue
+
+            # The candidate may have changed between the initial read and the
+            # row lock. Recheck its capacity while holding the lock.
+            if self._balanced_submission_candidates(graded_by).filter(pk=peer_workflow.pk).exists():
+                return PeerWorkflow.create_item(self, peer_workflow.submission_uuid)
+
+            unavailable_ids.append(peer_workflow.pk)
 
     def get_submission_for_over_grading(self):
         """
