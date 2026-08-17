@@ -506,6 +506,31 @@ class TestPeerApi(CacheResetTest):
         self.assertEqual(len(pwis), 1)
         self.assertNotEqual(pwis[0].started_at, yesterday)
 
+    def test_get_submission_to_assess_uses_balanced_reservation(self):
+        tim_sub, _ = self._create_student_and_submission("Tim", "Tim's answer")
+        self._create_student_and_submission("Bob", "Bob's answer")
+        self._create_student_and_submission("Sally", "Sally's answer")
+
+        first_submission = peer_api.get_submission_to_assess(
+            tim_sub["uuid"],
+            REQUIRED_GRADED_BY,
+            use_balanced_queue=True,
+        )
+        second_submission = peer_api.get_submission_to_assess(
+            tim_sub["uuid"],
+            REQUIRED_GRADED_BY,
+            use_balanced_queue=True,
+        )
+
+        self.assertEqual(first_submission["uuid"], second_submission["uuid"])
+        self.assertEqual(
+            1,
+            PeerWorkflowItem.objects.filter(
+                scorer__submission_uuid=tim_sub["uuid"],
+                assessment__isnull=True,
+            ).count(),
+        )
+
     def test_peer_workflow_integrity_error(self):
         tim_sub, __ = self._create_student_and_submission("Tim", "Tim's answer")
         with patch("openassessment.assessment.models.peer.PeerWorkflow.objects.get_or_create") as mock_peer:
@@ -1121,6 +1146,41 @@ class TestPeerApi(CacheResetTest):
         # She isn't able to get the submission uuid to assess.
         submission_uuid = buffy_workflow.get_submission_for_review(3)
         self.assertNotEqual(xander_answer["uuid"], submission_uuid)
+
+    def test_balanced_queue_prioritizes_least_covered_submission(self):
+        buffy_answer, _ = self._create_student_and_submission("Buffy", "Buffy's answer")
+        xander_answer, _ = self._create_student_and_submission("Xander", "Xander's answer")
+        willow_answer, _ = self._create_student_and_submission("Willow", "Willow's answer")
+
+        buffy_workflow = PeerWorkflow.get_by_submission_uuid(buffy_answer["uuid"])
+        willow_workflow = PeerWorkflow.get_by_submission_uuid(willow_answer["uuid"])
+
+        # Xander has one active lease while Willow has no coverage. The
+        # balanced queue must select Willow regardless of creation order.
+        PeerWorkflow.create_item(willow_workflow, xander_answer["uuid"])
+
+        submission_uuid = buffy_workflow.get_submission_for_review(
+            3,
+            use_balanced_queue=True,
+        )
+
+        self.assertEqual(willow_answer["uuid"], submission_uuid)
+
+    def test_balanced_queue_reserves_submission_atomically(self):
+        buffy_answer, _ = self._create_student_and_submission("Buffy", "Buffy's answer")
+        self._create_student_and_submission("Xander", "Xander's answer")
+        self._create_student_and_submission("Willow", "Willow's answer")
+
+        buffy_workflow = PeerWorkflow.get_by_submission_uuid(buffy_answer["uuid"])
+        first_item = buffy_workflow.reserve_submission_for_review(3)
+        second_item = buffy_workflow.reserve_submission_for_review(3)
+
+        self.assertIsNotNone(first_item)
+        self.assertEqual(first_item.id, second_item.id)
+        self.assertEqual(
+            1,
+            PeerWorkflowItem.objects.filter(scorer=buffy_workflow, assessment__isnull=True).count(),
+        )
 
     def test_get_submission_for_over_grading(self):
         buffy_answer, _ = self._create_student_and_submission("Buffy", "Buffy's answer")

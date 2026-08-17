@@ -216,6 +216,32 @@ class TestPeerAssessment(XBlockHandlerTestCase, SubmissionTestMixin):
         # Validate Peer Rendering.
         self.assertIn(b"available", peer_response.body)
 
+    @scenario('data/peer_assessment_scenario.xml', user_id='Bob')
+    def test_balanced_queue_enabled_for_distinct_periods(self, xblock):
+        xblock.submission_due = "2026-08-05T22:00:00Z"
+        assessments = copy.deepcopy(xblock.rubric_assessments)
+        for assessment in assessments:
+            if assessment["name"] == "peer-assessment":
+                assessment["start"] = "2026-08-06T08:00:00Z"
+        xblock.rubric_assessments = assessments
+
+        self.assertTrue(xblock.peer_assessment_data().use_balanced_queue)
+
+    @scenario('data/peer_assessment_scenario.xml', user_id='Bob')
+    def test_balanced_queue_disabled_for_overlapping_periods(self, xblock):
+        xblock.submission_due = "2026-08-06T22:00:00Z"
+        assessments = copy.deepcopy(xblock.rubric_assessments)
+        for assessment in assessments:
+            if assessment["name"] == "peer-assessment":
+                assessment["start"] = "2026-08-06T08:00:00Z"
+        xblock.rubric_assessments = assessments
+
+        self.assertFalse(xblock.peer_assessment_data().use_balanced_queue)
+
+    @scenario('data/peer_assessment_scenario.xml', user_id='Bob')
+    def test_balanced_queue_disabled_without_dates(self, xblock):
+        self.assertFalse(xblock.peer_assessment_data().use_balanced_queue)
+
     @scenario('data/over_grade_scenario.xml', user_id='Bob')
     def test_turbo_grading(self, xblock):
         student_item = xblock.get_student_item_dict()

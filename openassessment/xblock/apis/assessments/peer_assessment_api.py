@@ -80,9 +80,23 @@ class PeerAssessmentAPI(StepDataAPI):
         """
         peer_submission = peer_api.get_submission_to_assess(
             self.submission_uuid, self.assessment["must_be_graded_by"],
-            peek=True
+            peek=True,
+            use_balanced_queue=self.use_balanced_queue,
         )
         return not bool(peer_submission)
+
+    @property
+    def use_balanced_queue(self):
+        """Use balanced allocation when submission and peer-review periods do not overlap."""
+        __, __, __, submission_due = self.config_data.is_closed(
+            step="submission",
+            course_staff=False,
+        )
+        __, __, peer_start, __ = self.config_data.is_closed(
+            step="peer-assessment",
+            course_staff=False,
+        )
+        return submission_due <= peer_start
 
     @property
     def has_finished(self):
@@ -146,7 +160,9 @@ class PeerAssessmentAPI(StepDataAPI):
         peer_submission = False
         try:
             peer_submission = peer_api.get_submission_to_assess(
-                self.submission_uuid, self.assessment["must_be_graded_by"]
+                self.submission_uuid,
+                self.assessment["must_be_graded_by"],
+                use_balanced_queue=self.use_balanced_queue,
             )
             self.config_data.publish_event(
                 "openassessmentblock.get_peer_submission",
