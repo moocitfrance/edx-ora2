@@ -15,7 +15,7 @@ from typing import List, Set
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.db.models import CharField, F, OuterRef, Subquery, QuerySet
+from django.db.models import CharField, Exists, F, OuterRef, Subquery, QuerySet
 from django.db.models.functions import Coalesce
 from django.utils.translation import gettext as _
 import requests
@@ -30,7 +30,7 @@ from openassessment.runtime_imports.functions import get_course_blocks, modulest
 from openassessment.assessment.api import peer as peer_api
 from openassessment.assessment.models import Assessment, AssessmentFeedback, AssessmentPart
 from openassessment.fileupload.api import get_download_url
-from openassessment.workflow.models import AssessmentWorkflow, TeamAssessmentWorkflow
+from openassessment.workflow.models import AssessmentWorkflow, AssessmentWorkflowStep, TeamAssessmentWorkflow
 
 
 logger = logging.getLogger(__name__)
@@ -463,6 +463,26 @@ class OraAggregateData:
     Aggregate all the ORA data into a single table-like data structure.
     """
 
+    @staticmethod
+    def _reporting_status(workflow_status, step_statuses):
+        """Return a useful reporting status for a skippable peer step.
+
+        ORA intentionally allows the peer step to be skipped while it remains
+        incomplete. The workflow's cached status can consequently advance to
+        ``self`` even though the learner still has peer assessments to do.
+        Preserve that workflow behavior, but report ``peer`` until the
+        submitter has actually completed their peer requirement.
+        """
+        peer_status = step_statuses.get('peer')
+        if (
+            workflow_status == AssessmentWorkflow.STATUS.self
+            and peer_status
+            and peer_status.get('skipped')
+            and not peer_status.get('complete')
+        ):
+            return AssessmentWorkflow.STATUS.peer
+        return workflow_status
+
     @classmethod
     def _map_students_and_scorers_ids_to_usernames(cls, all_submission_information):
         """
@@ -824,10 +844,12 @@ class OraAggregateData:
                 final_grade_points_earned = ''
                 final_grade_points_possible = ''
 
+            reporting_status = cls._reporting_status(aw.status, statuses)
+
             row = [
                 aw.item_id,
                 submission_dict['student_item']['student_id'],
-                aw.status,
+                reporting_status,
             ] + steps_statuses + [
                 peers_graded,
                 graded_by_count,
@@ -892,12 +914,37 @@ class OraAggregateData:
         else:
             statuses = all_valid_ora_statuses
 
-        items = AssessmentWorkflow.objects.filter(course_id=course_id, status__in=statuses).values('item_id', 'status')
+        query_statuses = set(statuses)
+        if AssessmentWorkflow.STATUS.peer in statuses:
+            # A cached ``self`` status may still represent an incomplete,
+            # skippable peer step. Include those rows so they can be
+            # reclassified below.
+            query_statuses.add(AssessmentWorkflow.STATUS.self)
+
+        pending_skipped_peer_steps = AssessmentWorkflowStep.objects.filter(
+            workflow_id=OuterRef('pk'),
+            name=AssessmentWorkflow.STATUS.peer,
+            skipped=True,
+            submitter_completed_at__isnull=True,
+        )
+        items = (
+            AssessmentWorkflow.objects
+            .filter(course_id=course_id, status__in=query_statuses)
+            .annotate(has_pending_skipped_peer=Exists(pending_skipped_peer_steps))
+            .values('item_id', 'status', 'has_pending_skipped_peer')
+        )
 
         result = defaultdict(lambda: {status: 0 for status in statuses})
         for item in items:
             item_id = item['item_id']
             status = item['status']
+            if (
+                status == AssessmentWorkflow.STATUS.self
+                and item['has_pending_skipped_peer']
+            ):
+                status = AssessmentWorkflow.STATUS.peer
+            if status not in statuses:
+                continue
             result[item_id]['total'] = result[item_id].get('total', 0) + 1
             if status in statuses:
                 result[item_id][status] += 1

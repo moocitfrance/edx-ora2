@@ -29,6 +29,7 @@ from openassessment.data import (
 from openassessment.test_utils import TransactionCacheResetTest
 from openassessment.tests.factories import *  # pylint: disable=wildcard-import
 from openassessment.workflow import api as workflow_api, team_api as team_workflow_api
+from openassessment.workflow.models import AssessmentWorkflow
 
 
 COURSE_ID = "Test_Course"
@@ -975,6 +976,31 @@ class TestOraAggregateDataIntegration(TransactionCacheResetTest):
             1,
             2,
         ])
+
+    def test_reports_incomplete_skipped_peer_step_as_peer(self):
+        pending_student_id = self._other_student('pending_peer')
+        pending_submission = self._create_submission({
+            'student_id': pending_student_id,
+            'course_id': COURSE_ID,
+            'item_id': ITEM_ID,
+            'item_type': 'openassessment',
+        }, STEPS)
+        workflow = AssessmentWorkflow.objects.get(submission_uuid=pending_submission['uuid'])
+        workflow.status = AssessmentWorkflow.STATUS.self
+        workflow.save()
+        peer_step = workflow.steps.get(name=AssessmentWorkflow.STATUS.peer)
+        peer_step.skipped = True
+        peer_step.save()
+
+        response_counts = OraAggregateData.collect_ora2_responses(COURSE_ID)
+        self.assertEqual(response_counts[ITEM_ID]['peer'], 2)
+        self.assertEqual(response_counts[ITEM_ID]['self'], 0)
+
+        headers, rows = OraAggregateData.collect_ora2_summary(COURSE_ID)
+        status_index = headers.index('status')
+        student_index = headers.index('student_id')
+        pending_row = next(row for row in rows if row[student_index] == pending_student_id)
+        self.assertEqual(pending_row[status_index], AssessmentWorkflow.STATUS.peer)
 
     def test_collect_ora2_responses(self):
         item_id2 = self._other_item(2)
